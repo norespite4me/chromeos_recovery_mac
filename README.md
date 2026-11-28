@@ -3,7 +3,7 @@
 This is an independent project. It is not affiliated with, endorsed by, or
 maintained by Google.
 
-Run `bash recovery.sh` on a Mac to download a recovery image and write it to an
+Run `bash recovery.sh` on a Mac to download a recovery image and write it to a
 USB drive. Select the Chromebook by name or by the model shown on its recovery
 screen. **The selected USB drive will be completely erased.**
 
@@ -29,8 +29,6 @@ To preselect a drive, set `DEVICE` to a whole disk such as `/dev/disk4`. The
 same eligibility checks and destructive-write confirmations still apply.
 `--config URL` selects an alternate catalog; use only catalogs you trust, as
 their checksums and image URLs determine what is written.
-
-Run the offline safety tests with `bash tests/recovery_test.sh`.
 
 ## Attribution
 
