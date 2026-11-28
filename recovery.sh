@@ -68,10 +68,114 @@ require_tools() {
   printf 'Using %s to write the recovery image.\n' "$WRITER_NAME"
 }
 
+format_bytes() {
+  awk -v bytes="$1" 'BEGIN {
+    split("B KiB MiB GiB TiB", units, " ")
+    unit=1
+    while (bytes >= 1024 && unit < 5) {
+      bytes /= 1024
+      unit++
+    }
+    if (unit == 1) printf "%.0f %s", bytes, units[unit]
+    else if (bytes >= 100) printf "%.0f %s", bytes, units[unit]
+    else if (bytes >= 10) printf "%.1f %s", bytes, units[unit]
+    else printf "%.2f %s", bytes, units[unit]
+  }'
+}
+
+draw_progress() {
+  local label="$1" current="$2" total="$3"
+  local percent filled remaining i current_text total_text
+  percent=$((current * 100 / total))
+  [ "$percent" -le 100 ] || percent=100
+  filled=$((percent * 18 / 100))
+  remaining=$((18 - filled))
+  current_text="$(format_bytes "$current")"
+  total_text="$(format_bytes "$total")"
+
+  printf '\r\033[2K\033[1;36m%-14.14s\033[0m [' "$label"
+  printf '\033[32m'
+  for ((i=0; i<filled; i++)); do printf '#'; done
+  printf '\033[0m'
+  for ((i=0; i<remaining; i++)); do printf '.'; done
+  printf '] %3d%%  %8s / %-8s' "$percent" "$current_text" "$total_text"
+}
+
+run_with_file_progress() {
+  local label="$1" output_file="$2" total="$3"
+  local pid current status
+  shift 3
+
+  if [ ! -t 2 ]; then
+    printf '%s...\n' "$label" >&2
+    "$@"
+    return
+  fi
+
+  "$@" &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    current="$(stat -f %z "$output_file" 2>/dev/null || printf '0')"
+    [[ "$current" =~ ^[0-9]+$ ]] || current=0
+    draw_progress "$label" "$current" "$total" >&2
+    sleep 0.2
+  done
+
+  if wait "$pid"; then
+    draw_progress "$label" "$total" "$total" >&2
+    printf '\n' >&2
+  else
+    status=$?
+    current="$(stat -f %z "$output_file" 2>/dev/null || printf '0')"
+    [[ "$current" =~ ^[0-9]+$ ]] || current=0
+    draw_progress "$label" "$current" "$total" >&2
+    printf '\n' >&2
+    return "$status"
+  fi
+}
+
+run_activity() {
+  local label="$1" pid status frame=0 elapsed=0
+  shift
+
+  if [ ! -t 2 ]; then
+    printf '%s...\n' "$label" >&2
+    "$@"
+    return
+  fi
+
+  "$@" &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    printf '\r\033[2K\033[1;36m%-14.14s\033[0m [\033[32m' "$label" >&2
+    case "$frame" in
+      0) printf '.#................';;
+      1) printf '...#..............';;
+      2) printf '......#...........';;
+      3) printf '.........#........';;
+      4) printf '............#.....';;
+      *) printf '...............#..';;
+    esac
+    printf '\033[0m]  %ss' "$elapsed" >&2
+    frame=$(((frame + 1) % 6))
+    elapsed=$((elapsed + 1))
+    sleep 1
+  done
+
+  if wait "$pid"; then
+    printf '\r\033[2K\033[1;36m%-14.14s\033[0m [\033[32m##################\033[0m] \033[1;32mDone\033[0m\n' "$label" >&2
+  else
+    status=$?
+    printf '\r\033[2K\033[1;36m%-14.14s\033[0m [\033[31mFailed\033[0m]\n' "$label" >&2
+    return "$status"
+  fi
+}
+
 cleanup() {
   if [ -n "$SESSION_DIR" ]; then
     rm -f "$SESSION_DIR/catalog" "$SESSION_DIR/disks.plist" \
-      "$SESSION_DIR/disk.plist" "$SESSION_DIR/image.zip" "$SESSION_DIR/image.bin"
+      "$SESSION_DIR/disk.plist" "$SESSION_DIR/image.zip" "$SESSION_DIR/image.bin" \
+      "$SESSION_DIR/image.sha1"
     rmdir "$SESSION_DIR" || printf 'Warning: could not remove temporary directory %s\n' "$SESSION_DIR" >&2
   fi
 }
@@ -157,16 +261,22 @@ fetch_image() {
   awk -v available="$available_kb" -v zip="$zip_size" -v image="$image_size" \
     'BEGIN {exit !(available * 1024 >= zip + image)}' || die 'Not enough free space for the archive and extracted image.'
 
-  printf '\nDownloading recovery image (this may take a while)...\n'
-  curl --fail --location --proto '=https' --proto-redir '=https' --show-error --progress-bar --output "$SESSION_DIR/image.zip" "$url" || die 'Image download failed.'
+  printf '\n'
+  run_with_file_progress 'Download image' "$SESSION_DIR/image.zip" "$zip_size" \
+    curl --fail --location --proto '=https' --proto-redir '=https' --show-error \
+    --silent --output "$SESSION_DIR/image.zip" "$url" || die 'Image download failed.'
   actual_size="$(stat -f %z "$SESSION_DIR/image.zip")"
   [ "$actual_size" = "$zip_size" ] || die "Downloaded archive size does not match the catalog (expected $zip_size, got $actual_size)."
-  actual_sum="$(shasum -a 1 "$SESSION_DIR/image.zip")"
-  actual_sum="${actual_sum%% *}"
+  run_activity 'Verify checksum' sh -c \
+    'shasum -a 1 "$1" > "$2"' sh "$SESSION_DIR/image.zip" "$SESSION_DIR/image.sha1" ||
+    die 'Unable to calculate the downloaded archive checksum.'
+  actual_sum="$(awk 'NR == 1 {print $1}' "$SESSION_DIR/image.sha1")"
   [ "$actual_sum" = "$checksum" ] || die 'Downloaded archive SHA-1 checksum does not match the catalog.'
 
-  printf 'Extracting verified recovery image...\n'
-  unzip -p "$SESSION_DIR/image.zip" "$name" > "$SESSION_DIR/image.bin" || die 'Unable to extract the image from the archive.'
+  run_with_file_progress 'Extract image' "$SESSION_DIR/image.bin" "$image_size" \
+    sh -c 'unzip -p "$1" "$2" > "$3"' sh \
+    "$SESSION_DIR/image.zip" "$name" "$SESSION_DIR/image.bin" ||
+    die 'Unable to extract the image from the archive.'
   actual_size="$(stat -f %z "$SESSION_DIR/image.bin")"
   [ "$actual_size" = "$image_size" ] || die "Extracted image size does not match the catalog (expected $image_size, got $actual_size)."
   IMAGE_SIZE="$image_size"
@@ -253,11 +363,15 @@ write_image() {
   inspect_disk "$SELECTED_DISK" && [ "$DISK_IDENTITY" = "$identity" ] || die 'The selected disk changed; refusing to write.'
   diskutil unmountDisk "/dev/$SELECTED_DISK" || die 'Unable to unmount the entire disk.'
   inspect_disk "$SELECTED_DISK" && [ "$DISK_IDENTITY" = "$identity" ] || die 'The selected disk changed after unmounting; refusing to write.'
-  printf '\nWriting recovery image to /dev/r%s with %s...\n' "$SELECTED_DISK" "$WRITER_NAME"
+  printf '\nUsing %s to write /dev/r%s.\n' "$WRITER_NAME" "$SELECTED_DISK"
   if [ "$WRITER_NAME" = dc3dd ]; then
-    sudo "$WRITER" "if=$SESSION_DIR/image.bin" "of=/dev/r$SELECTED_DISK" bufsz=4M || die 'dc3dd failed to write the image.'
+    run_activity 'Write to USB' sudo "$WRITER" \
+      "if=$SESSION_DIR/image.bin" "of=/dev/r$SELECTED_DISK" bufsz=4M ||
+      die 'dc3dd failed to write the image.'
   else
-    sudo "$WRITER" "if=$SESSION_DIR/image.bin" "of=/dev/r$SELECTED_DISK" bs=4194304 || die 'dd failed to write the image.'
+    run_activity 'Write to USB' sudo "$WRITER" \
+      "if=$SESSION_DIR/image.bin" "of=/dev/r$SELECTED_DISK" bs=4194304 ||
+      die 'dd failed to write the image.'
   fi
   sync
   printf '\nRecovery image written successfully. You can now eject /dev/%s using Disk Utility.\n' "$SELECTED_DISK"
